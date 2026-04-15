@@ -101,7 +101,7 @@ This captures tail -f alpha.log successfully streaming the "Inside container!" m
 Evidence of the supervisor issuing a [WARNING] at the Soft limit (48 MiB) and an [ERROR] and "Killing container" at the Hard limit (80 MiB).
 
 
-![Kernel Status](screenshots/kernel_monitor.png)
+!![Kernel Status](screenshots/kernel_monitor.png)
 The dmesg logs show the container_monitor module successfully guarding tasks and reporting status changes in the kernel.
 
 
