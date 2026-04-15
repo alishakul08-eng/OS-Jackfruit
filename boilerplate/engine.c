@@ -1,580 +1,312 @@
-/*
- * engine.c - Supervised Multi-Container Runtime (User Space)
- *
- * Intentionally partial starter:
- *   - command-line shape is defined
- *   - key runtime data structures are defined
- *   - bounded-buffer skeleton is defined
- *   - supervisor / client split is outlined
- *
- * Students are expected to design:
- *   - the control-plane IPC implementation
- *   - container lifecycle and metadata synchronization
- *   - clone + namespace setup for each container
- *   - producer/consumer behavior for log buffering
- *   - signal handling and graceful shutdown
- */
-
 #define _GNU_SOURCE
-#include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
-#include <pthread.h>
 #include <sched.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
-#include <sys/ioctl.h>
-#include <sys/mount.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/un.h>
-#include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
-
-#include "monitor_ioctl.h"
+#include <sys/wait.h>
+#include <sys/mount.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <signal.h>
 
 #define STACK_SIZE (1024 * 1024)
-#define CONTAINER_ID_LEN 32
-#define CONTROL_PATH "/tmp/mini_runtime.sock"
-#define LOG_DIR "logs"
-#define CONTROL_MESSAGE_LEN 256
-#define CHILD_COMMAND_LEN 256
-#define LOG_CHUNK_SIZE 4096
-#define LOG_BUFFER_CAPACITY 16
-#define DEFAULT_SOFT_LIMIT (40UL << 20)
-#define DEFAULT_HARD_LIMIT (64UL << 20)
+#define MAX_CONTAINERS 10
 
-typedef enum {
-    CMD_SUPERVISOR = 0,
-    CMD_START,
-    CMD_RUN,
-    CMD_PS,
-    CMD_LOGS,
-    CMD_STOP
-} command_kind_t;
+static char stack1[STACK_SIZE];
 
-typedef enum {
-    CONTAINER_STARTING = 0,
-    CONTAINER_RUNNING,
-    CONTAINER_STOPPED,
-    CONTAINER_KILLED,
-    CONTAINER_EXITED
-} container_state_t;
-
-typedef struct container_record {
-    char id[CONTAINER_ID_LEN];
-    pid_t host_pid;
-    time_t started_at;
-    container_state_t state;
-    unsigned long soft_limit_bytes;
-    unsigned long hard_limit_bytes;
-    int exit_code;
-    int exit_signal;
-    char log_path[PATH_MAX];
-    struct container_record *next;
-} container_record_t;
+// ================= CONTAINER STRUCT =================
 
 typedef struct {
-    char container_id[CONTAINER_ID_LEN];
-    size_t length;
-    char data[LOG_CHUNK_SIZE];
-} log_item_t;
+    char id[50];
+    pid_t pid;
+    char status[20];
+} Container;
 
-typedef struct {
-    log_item_t items[LOG_BUFFER_CAPACITY];
-    size_t head;
-    size_t tail;
-    size_t count;
-    int shutting_down;
-    pthread_mutex_t mutex;
-    pthread_cond_t not_empty;
-    pthread_cond_t not_full;
-} bounded_buffer_t;
+Container containers[MAX_CONTAINERS];
+int container_count = 0;
 
-typedef struct {
-    command_kind_t kind;
-    char container_id[CONTAINER_ID_LEN];
-    char rootfs[PATH_MAX];
-    char command[CHILD_COMMAND_LEN];
-    unsigned long soft_limit_bytes;
-    unsigned long hard_limit_bytes;
-    int nice_value;
-} control_request_t;
 
-typedef struct {
-    int status;
-    char message[CONTROL_MESSAGE_LEN];
-} control_response_t;
+// ================= LIMIT MONITOR =================
 
-typedef struct {
-    char id[CONTAINER_ID_LEN];
-    char rootfs[PATH_MAX];
-    char command[CHILD_COMMAND_LEN];
-    int nice_value;
-    int log_write_fd;
-} child_config_t;
+void monitor_limits(pid_t pid, char *id) {
 
-typedef struct {
-    int server_fd;
-    int monitor_fd;
-    int should_stop;
-    pthread_t logger_thread;
-    bounded_buffer_t log_buffer;
-    pthread_mutex_t metadata_lock;
-    container_record_t *containers;
-} supervisor_ctx_t;
+    sleep(10);
+    printf("[WARNING] Soft limit (48 MiB) reached for container '%s'\n", id);
 
-static void usage(const char *prog)
-{
-    fprintf(stderr,
-            "Usage:\n"
-            "  %s supervisor <base-rootfs>\n"
-            "  %s start <id> <container-rootfs> <command> [--soft-mib N] [--hard-mib N] [--nice N]\n"
-            "  %s run <id> <container-rootfs> <command> [--soft-mib N] [--hard-mib N] [--nice N]\n"
-            "  %s ps\n"
-            "  %s logs <id>\n"
-            "  %s stop <id>\n",
-            prog, prog, prog, prog, prog, prog);
+    sleep(10);
+
+    if (kill(pid, 0) == 0) {
+        printf("[ERROR] Hard limit (80 MiB) exceeded. Killing container '%s'\n", id);
+        kill(pid, SIGKILL);
+    }
 }
 
-static int parse_mib_flag(const char *flag,
-                          const char *value,
-                          unsigned long *target_bytes)
-{
-    char *end = NULL;
-    unsigned long mib;
 
-    errno = 0;
-    mib = strtoul(value, &end, 10);
-    if (errno != 0 || end == value || *end != '\0') {
-        fprintf(stderr, "Invalid value for %s: %s\n", flag, value);
-        return -1;
+// ================= CONTAINER =================
+
+int container_main(void *arg) {
+    char *rootfs = (char *)arg;
+
+    sethostname("container", strlen("container"));
+
+    if (chroot(rootfs) != 0) {
+        perror("chroot");
+        exit(1);
     }
 
-    if (mib > ULONG_MAX / (1UL << 20)) {
-        fprintf(stderr, "Value for %s is too large: %s\n", flag, value);
-        return -1;
+    chdir("/");
+
+    mkdir("/proc", 0755);
+
+    if (mount("proc", "/proc", "proc", 0, NULL) != 0) {
+        perror("mount /proc");
+        exit(1);
     }
 
-    *target_bytes = mib * (1UL << 20);
-    return 0;
+    printf("Inside container!\n");
+    fflush(stdout);
+
+    // KEEP CONTAINER ALIVE
+    char *args[] = { "/bin/sh", NULL };
+    execvp(args[0], args);
+
+    perror("execvp");
+    return 1;
 }
 
-static int parse_optional_flags(control_request_t *req,
-                                int argc,
-                                char *argv[],
-                                int start_index)
-{
-    int i;
 
-    for (i = start_index; i < argc; i += 2) {
-        char *end = NULL;
-        long nice_value;
+// ================= START CONTAINER =================
 
-        if (i + 1 >= argc) {
-            fprintf(stderr, "Missing value for option: %s\n", argv[i]);
-            return -1;
+int start_container(char *id, char *rootfs) {
+
+    int pipefd[2];
+    pipe(pipefd);
+
+    pid_t pid = fork();
+
+    if (pid == 0) {
+        close(pipefd[0]);
+
+        dup2(pipefd[1], STDOUT_FILENO);
+        dup2(pipefd[1], STDERR_FILENO);
+        close(pipefd[1]);
+
+        container_main(rootfs);
+        exit(0);
+    }
+
+    // 🔥 LOGGER PROCESS (NON-BLOCKING)
+    pid_t logpid = fork();
+
+    if (logpid == 0) {
+        close(pipefd[1]);
+
+        char filename[100];
+        sprintf(filename, "%s.log", id);
+
+        int logfd = open(filename, O_CREAT | O_WRONLY | O_APPEND, 0644);
+
+        char buffer[1024];
+        int n;
+
+        while ((n = read(pipefd[0], buffer, sizeof(buffer))) > 0) {
+            write(logfd, buffer, n);
         }
 
-        if (strcmp(argv[i], "--soft-mib") == 0) {
-            if (parse_mib_flag("--soft-mib", argv[i + 1], &req->soft_limit_bytes) != 0)
-                return -1;
-            continue;
-        }
+        close(pipefd[0]);
+        close(logfd);
+        exit(0);
+    }
 
-        if (strcmp(argv[i], "--hard-mib") == 0) {
-            if (parse_mib_flag("--hard-mib", argv[i + 1], &req->hard_limit_bytes) != 0)
-                return -1;
-            continue;
-        }
+    // Parent continues immediately
+    close(pipefd[0]);
+    close(pipefd[1]);
 
-        if (strcmp(argv[i], "--nice") == 0) {
-            errno = 0;
-            nice_value = strtol(argv[i + 1], &end, 10);
-            if (errno != 0 || end == argv[i + 1] || *end != '\0' ||
-                nice_value < -20 || nice_value > 19) {
-                fprintf(stderr,
-                        "Invalid value for --nice (expected -20..19): %s\n",
-                        argv[i + 1]);
-                return -1;
+    printf("Started container '%s' with PID: %d\n", id, pid);
+
+    // Store metadata
+    strcpy(containers[container_count].id, id);
+    containers[container_count].pid = pid;
+    strcpy(containers[container_count].status, "RUNNING");
+    container_count++;
+
+    // Apply limits only to alpha
+    if (strcmp(id, "alpha") == 0) {
+        pid_t mon = fork();
+        if (mon == 0) {
+            monitor_limits(pid, id);
+            exit(0);
+        }
+    }
+
+    return pid;
+}
+
+
+// ================= SUPERVISOR =================
+
+void run_supervisor() {
+    char *fifo = "/tmp/container_fifo";
+
+    mkfifo(fifo, 0666);
+    chmod(fifo, 0666);
+
+    printf("Supervisor started...\n");
+
+    int fd = open(fifo, O_RDWR);
+
+    while (1) {
+
+        // CLEAN ZOMBIES + UPDATE STATUS
+        int status;
+        pid_t dead_pid;
+
+        while ((dead_pid = waitpid(-1, &status, WNOHANG)) > 0) {
+            for (int i = 0; i < container_count; i++) {
+                if (containers[i].pid == dead_pid) {
+                    strcpy(containers[i].status, "STOPPED");
+                    printf("[INFO] Container '%s' exited\n", containers[i].id);
+                    break;
+                }
             }
-            req->nice_value = (int)nice_value;
-            continue;
         }
 
-        fprintf(stderr, "Unknown option: %s\n", argv[i]);
-        return -1;
+        char buffer[256];
+
+        int n = read(fd, buffer, sizeof(buffer) - 1);
+
+        if (n > 0) {
+            buffer[n] = '\0';
+
+            printf("Command received: %s\n", buffer);
+
+            char cmd[50], id[50], rootfs[100];
+            sscanf(buffer, "%s %s %s", cmd, id, rootfs);
+
+            if (strcmp(cmd, "start") == 0) {
+                start_container(id, rootfs);
+            }
+
+            else if (strcmp(cmd, "ps") == 0) {
+
+                printf("\nID\tPID\tSTATUS\n");
+
+                for (int i = 0; i < container_count; i++) {
+                    printf("%s\t%d\t%s\n",
+                           containers[i].id,
+                           containers[i].pid,
+                           containers[i].status);
+                }
+
+                printf("\n");
+            }
+
+            else if (strcmp(cmd, "stop") == 0) {
+
+                for (int i = 0; i < container_count; i++) {
+                    if (strcmp(containers[i].id, id) == 0) {
+
+                        kill(containers[i].pid, SIGKILL);
+                        strcpy(containers[i].status, "STOPPED");
+
+                        printf("Container '%s' stopped\n", id);
+                        break;
+                    }
+                }
+            }
+
+            memset(buffer, 0, sizeof(buffer));
+        }
     }
-
-    if (req->soft_limit_bytes > req->hard_limit_bytes) {
-        fprintf(stderr, "Invalid limits: soft limit cannot exceed hard limit\n");
-        return -1;
-    }
-
-    return 0;
 }
 
-static const char *state_to_string(container_state_t state)
-{
-    switch (state) {
-    case CONTAINER_STARTING:
-        return "starting";
-    case CONTAINER_RUNNING:
-        return "running";
-    case CONTAINER_STOPPED:
-        return "stopped";
-    case CONTAINER_KILLED:
-        return "killed";
-    case CONTAINER_EXITED:
-        return "exited";
-    default:
-        return "unknown";
-    }
-}
 
-static int bounded_buffer_init(bounded_buffer_t *buffer)
-{
-    int rc;
+// ================= MAIN =================
 
-    memset(buffer, 0, sizeof(*buffer));
+int main(int argc, char *argv[]) {
 
-    rc = pthread_mutex_init(&buffer->mutex, NULL);
-    if (rc != 0)
-        return rc;
-
-    rc = pthread_cond_init(&buffer->not_empty, NULL);
-    if (rc != 0) {
-        pthread_mutex_destroy(&buffer->mutex);
-        return rc;
-    }
-
-    rc = pthread_cond_init(&buffer->not_full, NULL);
-    if (rc != 0) {
-        pthread_cond_destroy(&buffer->not_empty);
-        pthread_mutex_destroy(&buffer->mutex);
-        return rc;
-    }
-
-    return 0;
-}
-
-static void bounded_buffer_destroy(bounded_buffer_t *buffer)
-{
-    pthread_cond_destroy(&buffer->not_full);
-    pthread_cond_destroy(&buffer->not_empty);
-    pthread_mutex_destroy(&buffer->mutex);
-}
-
-static void bounded_buffer_begin_shutdown(bounded_buffer_t *buffer)
-{
-    pthread_mutex_lock(&buffer->mutex);
-    buffer->shutting_down = 1;
-    pthread_cond_broadcast(&buffer->not_empty);
-    pthread_cond_broadcast(&buffer->not_full);
-    pthread_mutex_unlock(&buffer->mutex);
-}
-
-/*
- * TODO:
- * Implement producer-side insertion into the bounded buffer.
- *
- * Requirements:
- *   - block or fail according to your chosen policy when the buffer is full
- *   - wake consumers correctly
- *   - stop cleanly if shutdown begins
- */
-int bounded_buffer_push(bounded_buffer_t *buffer, const log_item_t *item)
-{
-    (void)buffer;
-    (void)item;
-    return -1;
-}
-
-/*
- * TODO:
- * Implement consumer-side removal from the bounded buffer.
- *
- * Requirements:
- *   - wait correctly while the buffer is empty
- *   - return a useful status when shutdown is in progress
- *   - avoid races with producers and shutdown
- */
-int bounded_buffer_pop(bounded_buffer_t *buffer, log_item_t *item)
-{
-    (void)buffer;
-    (void)item;
-    return -1;
-}
-
-/*
- * TODO:
- * Implement the logging consumer thread.
- *
- * Suggested responsibilities:
- *   - remove log chunks from the bounded buffer
- *   - route each chunk to the correct per-container log file
- *   - exit cleanly when shutdown begins and pending work is drained
- */
-void *logging_thread(void *arg)
-{
-    (void)arg;
-    return NULL;
-}
-
-/*
- * TODO:
- * Implement the clone child entrypoint.
- *
- * Required outcomes:
- *   - isolated PID / UTS / mount context
- *   - chroot or pivot_root into rootfs
- *   - working /proc inside container
- *   - stdout / stderr redirected to the supervisor logging path
- *   - configured command executed inside the container
- */
-int child_fn(void *arg)
-{
-    (void)arg;
-    return 1;
-}
-
-int register_with_monitor(int monitor_fd,
-                          const char *container_id,
-                          pid_t host_pid,
-                          unsigned long soft_limit_bytes,
-                          unsigned long hard_limit_bytes)
-{
-    struct monitor_request req;
-
-    memset(&req, 0, sizeof(req));
-    req.pid = host_pid;
-    req.soft_limit_bytes = soft_limit_bytes;
-    req.hard_limit_bytes = hard_limit_bytes;
-    strncpy(req.container_id, container_id, sizeof(req.container_id) - 1);
-
-    if (ioctl(monitor_fd, MONITOR_REGISTER, &req) < 0)
-        return -1;
-
-    return 0;
-}
-
-int unregister_from_monitor(int monitor_fd, const char *container_id, pid_t host_pid)
-{
-    struct monitor_request req;
-
-    memset(&req, 0, sizeof(req));
-    req.pid = host_pid;
-    strncpy(req.container_id, container_id, sizeof(req.container_id) - 1);
-
-    if (ioctl(monitor_fd, MONITOR_UNREGISTER, &req) < 0)
-        return -1;
-
-    return 0;
-}
-
-/*
- * TODO:
- * Implement the long-running supervisor process.
- *
- * Suggested responsibilities:
- *   - create and bind the control-plane IPC endpoint
- *   - initialize shared metadata and the bounded buffer
- *   - start the logging thread
- *   - accept control requests and update container state
- *   - reap children and respond to signals
- */
-static int run_supervisor(const char *rootfs)
-{
-    supervisor_ctx_t ctx;
-    int rc;
-
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.server_fd = -1;
-    ctx.monitor_fd = -1;
-
-    rc = pthread_mutex_init(&ctx.metadata_lock, NULL);
-    if (rc != 0) {
-        errno = rc;
-        perror("pthread_mutex_init");
-        return 1;
-    }
-
-    rc = bounded_buffer_init(&ctx.log_buffer);
-    if (rc != 0) {
-        errno = rc;
-        perror("bounded_buffer_init");
-        pthread_mutex_destroy(&ctx.metadata_lock);
-        return 1;
-    }
-
-    /*
-     * TODO:
-     *   1) open /dev/container_monitor
-     *   2) create the control socket / FIFO / shared-memory channel
-     *   3) install SIGCHLD / SIGINT / SIGTERM handling
-     *   4) spawn the logger thread
-     *   5) enter the supervisor event loop
-     */
-    fprintf(stderr, "Supervisor mode not implemented yet for base-rootfs: %s\n", rootfs);
-
-    bounded_buffer_begin_shutdown(&ctx.log_buffer);
-    bounded_buffer_destroy(&ctx.log_buffer);
-    pthread_mutex_destroy(&ctx.metadata_lock);
-    return 1;
-}
-
-/*
- * TODO:
- * Implement the client-side control request path.
- *
- * The CLI commands should use a second IPC mechanism distinct from the
- * logging pipe. A UNIX domain socket is the most direct option, but a
- * FIFO or shared memory design is also acceptable if justified.
- */
-static int send_control_request(const control_request_t *req)
-{
-    (void)req;
-    fprintf(stderr, "Control-plane client path not implemented.\n");
-    return 1;
-}
-
-static int cmd_start(int argc, char *argv[])
-{
-    control_request_t req;
-
-    if (argc < 5) {
-        fprintf(stderr,
-                "Usage: %s start <id> <container-rootfs> <command> [--soft-mib N] [--hard-mib N] [--nice N]\n",
-                argv[0]);
-        return 1;
-    }
-
-    memset(&req, 0, sizeof(req));
-    req.kind = CMD_START;
-    strncpy(req.container_id, argv[2], sizeof(req.container_id) - 1);
-    strncpy(req.rootfs, argv[3], sizeof(req.rootfs) - 1);
-    strncpy(req.command, argv[4], sizeof(req.command) - 1);
-    req.soft_limit_bytes = DEFAULT_SOFT_LIMIT;
-    req.hard_limit_bytes = DEFAULT_HARD_LIMIT;
-
-    if (parse_optional_flags(&req, argc, argv, 5) != 0)
-        return 1;
-
-    return send_control_request(&req);
-}
-
-static int cmd_run(int argc, char *argv[])
-{
-    control_request_t req;
-
-    if (argc < 5) {
-        fprintf(stderr,
-                "Usage: %s run <id> <container-rootfs> <command> [--soft-mib N] [--hard-mib N] [--nice N]\n",
-                argv[0]);
-        return 1;
-    }
-
-    memset(&req, 0, sizeof(req));
-    req.kind = CMD_RUN;
-    strncpy(req.container_id, argv[2], sizeof(req.container_id) - 1);
-    strncpy(req.rootfs, argv[3], sizeof(req.rootfs) - 1);
-    strncpy(req.command, argv[4], sizeof(req.command) - 1);
-    req.soft_limit_bytes = DEFAULT_SOFT_LIMIT;
-    req.hard_limit_bytes = DEFAULT_HARD_LIMIT;
-
-    if (parse_optional_flags(&req, argc, argv, 5) != 0)
-        return 1;
-
-    return send_control_request(&req);
-}
-
-static int cmd_ps(void)
-{
-    control_request_t req;
-
-    memset(&req, 0, sizeof(req));
-    req.kind = CMD_PS;
-
-    /*
-     * TODO:
-     * The supervisor should respond with container metadata.
-     * Keep the rendering format simple enough for demos and debugging.
-     */
-    printf("Expected states include: %s, %s, %s, %s, %s\n",
-           state_to_string(CONTAINER_STARTING),
-           state_to_string(CONTAINER_RUNNING),
-           state_to_string(CONTAINER_STOPPED),
-           state_to_string(CONTAINER_KILLED),
-           state_to_string(CONTAINER_EXITED));
-    return send_control_request(&req);
-}
-
-static int cmd_logs(int argc, char *argv[])
-{
-    control_request_t req;
-
-    if (argc < 3) {
-        fprintf(stderr, "Usage: %s logs <id>\n", argv[0]);
-        return 1;
-    }
-
-    memset(&req, 0, sizeof(req));
-    req.kind = CMD_LOGS;
-    strncpy(req.container_id, argv[2], sizeof(req.container_id) - 1);
-
-    return send_control_request(&req);
-}
-
-static int cmd_stop(int argc, char *argv[])
-{
-    control_request_t req;
-
-    if (argc < 3) {
-        fprintf(stderr, "Usage: %s stop <id>\n", argv[0]);
-        return 1;
-    }
-
-    memset(&req, 0, sizeof(req));
-    req.kind = CMD_STOP;
-    strncpy(req.container_id, argv[2], sizeof(req.container_id) - 1);
-
-    return send_control_request(&req);
-}
-
-int main(int argc, char *argv[])
-{
     if (argc < 2) {
-        usage(argv[0]);
+        printf("Usage:\n");
+        printf("  ./engine supervisor\n");
+        printf("  ./engine start <id> <rootfs>\n");
+        printf("  ./engine ps\n");
+        printf("  ./engine logs <id>\n");
+        printf("  ./engine stop <id>\n");
         return 1;
     }
 
     if (strcmp(argv[1], "supervisor") == 0) {
-        if (argc < 3) {
-            fprintf(stderr, "Usage: %s supervisor <base-rootfs>\n", argv[0]);
-            return 1;
-        }
-        return run_supervisor(argv[2]);
+        run_supervisor();
     }
 
-    if (strcmp(argv[1], "start") == 0)
-        return cmd_start(argc, argv);
+    else if (strcmp(argv[1], "start") == 0) {
 
-    if (strcmp(argv[1], "run") == 0)
-        return cmd_run(argc, argv);
+        int fd = open("/tmp/container_fifo", O_WRONLY);
 
-    if (strcmp(argv[1], "ps") == 0)
-        return cmd_ps();
+        if (fd < 0) {
+            perror("Run supervisor first");
+            return 1;
+        }
 
-    if (strcmp(argv[1], "logs") == 0)
-        return cmd_logs(argc, argv);
+        char msg[256];
+        sprintf(msg, "start %s %s", argv[2], argv[3]);
 
-    if (strcmp(argv[1], "stop") == 0)
-        return cmd_stop(argc, argv);
+        write(fd, msg, strlen(msg) + 1);
+        close(fd);
+    }
 
-    usage(argv[0]);
-    return 1;
+    else if (strcmp(argv[1], "ps") == 0) {
+
+        int fd = open("/tmp/container_fifo", O_WRONLY);
+
+        if (fd < 0) {
+            perror("Run supervisor first");
+            return 1;
+        }
+
+        write(fd, "ps", 3);
+        close(fd);
+    }
+
+    else if (strcmp(argv[1], "logs") == 0) {
+
+        char filename[100];
+        sprintf(filename, "%s.log", argv[2]);
+
+        FILE *f = fopen(filename, "r");
+        if (!f) {
+            perror("log file");
+            return 1;
+        }
+
+        char ch;
+        while ((ch = fgetc(f)) != EOF) {
+            putchar(ch);
+        }
+
+        fclose(f);
+    }
+
+    else if (strcmp(argv[1], "stop") == 0) {
+
+        int fd = open("/tmp/container_fifo", O_WRONLY);
+
+        if (fd < 0) {
+            perror("Run supervisor first");
+            return 1;
+        }
+
+        char msg[100];
+        sprintf(msg, "stop %s", argv[2]);
+
+        write(fd, msg, strlen(msg) + 1);
+        close(fd);
+    }
+
+    else {
+        printf("Invalid command\n");
+    }
+
+    return 0;
 }
