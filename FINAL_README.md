@@ -90,10 +90,24 @@ sudo rmmod monitor
 # 📸 Demo Screenshots
 
 ![Supervisor](screenshots/multi_container_metadata.png)
+The screenshot shows the ps command outputting a table containing both alpha and beta containers, confirming multi-container tracking with their respective system PIDs.
+
+
 ![Logging Pipeline](screenshots/logging_pipeline.png)
+This captures tail -f alpha.log successfully streaming the "Inside container!" message, proving the bounded-buffer IPC and logging pipeline are functional.
+
+
 ![Limits](screenshots/limits_enforcement.png)
+Evidence of the supervisor issuing a [WARNING] at the Soft limit (48 MiB) and an [ERROR] and "Killing container" at the Hard limit (80 MiB).
+
+
 ![Kernel Status](screenshots/kernel_monitor.png)
+The dmesg logs show the container_monitor module successfully guarding tasks and reporting status changes in the kernel.
+
+
 ![Clean Teardown](screenshots/clean_teardown.png)
+The final ps aux | grep engine output shows that all defunct (zombie) processes have been cleared and the system state is clean.
+
 
 ------------------------------------------------------------------------
 
@@ -101,30 +115,58 @@ sudo rmmod monitor
 
 Explain namespaces, supervisor, IPC, logging, kernel module, scheduling.
 
-Namespaces: We utilized clone() with flags CLONE_NEWPID, CLONE_NEWNS, and CLONE_NEWUTS to ensure each container has its own isolated process tree, mount points, and hostname.\
+1. Isolation Mechanisms
+We achieved isolation using Namespaces (PID, UTS, Mount) and chroot.
 
-Supervisor: A central daemon manages the container lifecycle and uses waitpid to reap child processes, preventing the creation of zombies.\
+Namespaces ensure the container has its own process tree and hostname, preventing it from seeing other host processes.
 
-IPC: Communication is handled via a FIFO (named pipe) for CLI commands and standard pipes for capturing container output.\
+chroot restricts the process to its own rootfs directory, preventing it from accessing host files.
 
-Logging: A bounded-buffer model with producer and consumer threads ensures logs are captured without blocking the main execution flow.\
+The host kernel is still shared, meaning containers are more lightweight than VMs but share the same syscall interface.
 
-Kernel Module: The monitor.ko module uses a kernel timer to poll the Resident Set Size (RSS) of registered PIDs every second.\
+2. Supervisor and Process Lifecycle
+A long-running supervisor is essential for managing container lifecycles. It acts as the "init" process for the containers, responsible for process creation (via clone), tracking metadata (PIDs, memory limits), and reaping exited children to prevent zombie processes.
 
-Scheduling: We applied different nice values to the cloned processes to observe how the Linux CFS handles task priority.\
+3. IPC, Threads, and Synchronization
+Path A (Logging): Uses pipes to stream stdout from containers. We implement a producer-consumer model with a bounded buffer.
+
+Synchronization: We use Mutexes to prevent race conditions during buffer access and Condition Variables to ensure threads sleep when the buffer is empty/full, avoiding busy-waiting.
+
+Path B (Control): A Unix Domain Socket/FIFO allows the CLI client to communicate with the supervisor independently of the logging stream.
+
+4. Memory Management and Enforcement
+We track Resident Set Size (RSS), which measures the portion of memory occupied by a process that is held in main memory (RAM).
+
+Soft Limits: Act as a "low-pressure" warning for the user.
+
+Hard Limits: Act as a "critical" enforcement. These belong in kernel space (LKM) to ensure termination is immediate and cannot be ignored or delayed by user-space scheduling.
+
+5. Scheduling Behavior
+During experiments, we observed the Linux Completely Fair Scheduler (CFS) managing Alpha and Beta. By adjusting "niceness," we can influence how much CPU time a container receives, demonstrating how the kernel balances fairness with throughput.
+
 ------------------------------------------------------------------------
 
 # ⚙️ Design Decisions and Tradeoffs
 
 Explain design choices and tradeoffs.
 
-IOCTL Interface: We chose ioctl for the kernel-user bridge because it allows atomic transmission of complex data structures like PID and memory limits in a single call.\
+Tradeoff: chroot vs pivot_root
 
-Mutex Protection: A mutex was used in the kernel to protect the shared linked list of processes, as the monitoring logic requires a primitive that allows for sleeping.\
+Choice: chroot.
 
-Chroot: We utilized chroot for its simplicity in providing each container with a unique filesystem view from the rootfs-base template.\
+Tradeoff: While chroot is easier to implement for this lab, pivot_root is more secure as it prevents "breaking out" of the root directory. We chose chroot to prioritize the implementation of the logging pipeline and kernel monitor.
 
-Polling Frequency: The 1-second timer frequency balances the need for responsive resource enforcement with the goal of minimizing host CPU overhead.\
+Tradeoff: Bounded Buffer Size
+
+Choice: 4KB Buffer.
+
+Tradeoff: A smaller buffer saves memory but may cause the container to block if the consumer is slow. A larger buffer increases responsiveness but consumes more host RAM. We chose a balanced 4KB size for stability.
+
+Tradeoff: Kernel-Level Killing
+
+Choice: LKM-based enforcement.
+
+Tradeoff: It is more difficult to debug a kernel module than a user-space program, but it is the only way to guarantee that a memory-hogging container is killed the instant it violates the Hard Limit.
 
 ------------------------------------------------------------------------
 
